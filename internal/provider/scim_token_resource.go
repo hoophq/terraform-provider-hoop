@@ -18,6 +18,7 @@ import (
 var (
 	_ resource.Resource                = &scimTokenResource{}
 	_ resource.ResourceWithImportState = &scimTokenResource{}
+	_ resource.ResourceWithModifyPlan  = &scimTokenResource{}
 )
 
 const scimTokenID = "scim"
@@ -89,6 +90,22 @@ func (r *scimTokenResource) Schema(_ context.Context, _ resource.SchemaRequest, 
 	}
 }
 
+func (r *scimTokenResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() || !req.State.Raw.IsNull() || r.client == nil {
+		return
+	}
+	status, err := r.client.GetSCIMTokenStatus()
+	if err != nil || !status.Configured {
+		return
+	}
+	resp.Diagnostics.AddWarning(
+		"Existing SCIM Token Will Be Rotated",
+		"This organization already has an active SCIM bearer token. Applying this resource calls POST /api/scim/token "+
+			"and invalidates the existing token (existing SCIM clients will receive 401). "+
+			"If you want Terraform to track the existing token without rotating it, run `terraform import` instead.",
+	)
+}
+
 func (r *scimTokenResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	var plan scimTokenResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -126,6 +143,17 @@ func (r *scimTokenResource) Read(ctx context.Context, req resource.ReadRequest, 
 		return
 	}
 	if !status.Configured {
+		resp.State.RemoveResource(ctx)
+		return
+	}
+	if !state.RotatedAt.IsNull() && !state.RotatedAt.IsUnknown() && state.RotatedAt.ValueString() != "" &&
+		status.RotatedAt != nil && *status.RotatedAt != state.RotatedAt.ValueString() {
+		resp.Diagnostics.AddWarning(
+			"SCIM Token Rotated Outside Terraform",
+			fmt.Sprintf("The organization's SCIM token was rotated outside Terraform (state rotated_at=%s, gateway rotated_at=%s). "+
+				"The token stored in state is no longer valid; planning recreation to issue a fresh token.",
+				state.RotatedAt.ValueString(), *status.RotatedAt),
+		)
 		resp.State.RemoveResource(ctx)
 		return
 	}

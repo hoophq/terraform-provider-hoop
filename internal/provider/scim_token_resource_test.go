@@ -10,7 +10,10 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
+	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hoophq/terraform-provider-hoop/internal/hoop"
 )
@@ -107,6 +110,25 @@ resource "hoop_scim_token" "main" {
 					resource.TestCheckResourceAttr("hoop_scim_token.main", "rotated_at", "2026-01-01T00:00:02Z"),
 				),
 			},
+			// Out-of-band rotation on the gateway causes plan drift and issues a fresh valid token on apply.
+			{
+				PreConfig: func() {
+					gw.mu.Lock()
+					defer gw.mu.Unlock()
+					gw.seq++
+					gw.rotatedAt = fmt.Sprintf("2026-01-01T00:00:0%dZ", gw.seq)
+				},
+				Config: testProviderBlock + `
+resource "hoop_scim_token" "main" {
+  keepers = {
+    rotation = "2"
+  }
+}`,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("hoop_scim_token.main", "token", "hscim_token_4"),
+					resource.TestCheckResourceAttr("hoop_scim_token.main", "rotated_at", "2026-01-01T00:00:04Z"),
+				),
+			},
 			// Import reads metadata without error.
 			{
 				ResourceName:            "hoop_scim_token.main",
@@ -117,4 +139,38 @@ resource "hoop_scim_token" "main" {
 			},
 		},
 	})
+}
+
+func TestSCIMTokenModifyPlanWarnsWhenTokenExists(t *testing.T) {
+	gw := &fakeSCIMGateway{
+		rec:        &requestRecorder{},
+		configured: true,
+		seq:        1,
+		createdAt:  "2026-01-01T00:00:01Z",
+		rotatedAt:  "2026-01-01T00:00:01Z",
+	}
+	client, err := hoop.NewClient("https://hoop.example.com/api", "test-key", hoop.ClientOptions{HttpClient: clientFunc(gw.handle)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &scimTokenResource{client: client}
+	var schemaResp fwresource.SchemaResponse
+	r.Schema(t.Context(), fwresource.SchemaRequest{}, &schemaResp)
+	state := tfsdk.State{Schema: schemaResp.Schema, Raw: tftypes.NewValue(schemaResp.Schema.Type().TerraformType(t.Context()), nil)}
+	planVal := tftypes.NewValue(schemaResp.Schema.Type().TerraformType(t.Context()), map[string]tftypes.Value{
+		"id":            tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+		"keepers":       tftypes.NewValue(tftypes.Map{ElementType: tftypes.String}, nil),
+		"token":         tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+		"scim_base_url": tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+		"created_at":    tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+		"rotated_at":    tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+	})
+	plan := tfsdk.Plan{Schema: schemaResp.Schema, Raw: planVal}
+	var resp fwresource.ModifyPlanResponse
+	r.ModifyPlan(t.Context(), fwresource.ModifyPlanRequest{State: state, Plan: plan}, &resp)
+	if !resp.Diagnostics.HasError() && len(resp.Diagnostics.Warnings()) == 1 &&
+		resp.Diagnostics.Warnings()[0].Summary() == "Existing SCIM Token Will Be Rotated" {
+		return
+	}
+	t.Fatalf("expected 1 warning 'Existing SCIM Token Will Be Rotated', got diags=%v", resp.Diagnostics)
 }

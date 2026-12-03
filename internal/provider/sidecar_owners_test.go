@@ -29,6 +29,50 @@ resource "hoop_sidecar" "owned" {
 }`,
 				ExpectError: regexp.MustCompile(`Invalid Sidecar Owner Email`),
 			},
+			// Non-normalized emails and duplicates fail cleanly at plan (never taint after apply).
+			{
+				Config: testProviderBlock + `
+resource "hoop_sidecar" "owned" {
+  name          = "owned"
+  configuration = ` + sidecarConfigV1 + `
+  owners        = ["Ana@Example.com"]
+}`,
+				ExpectError: regexp.MustCompile(`Sidecar Owner Email Must Be Normalized`),
+			},
+			{
+				Config: testProviderBlock + `
+resource "hoop_sidecar" "owned" {
+  name          = "owned"
+  configuration = ` + sidecarConfigV1 + `
+  owners        = [" bo@example.com "]
+}`,
+				ExpectError: regexp.MustCompile(`Sidecar Owner Email Must Be Normalized`),
+			},
+			{
+				Config: testProviderBlock + `
+resource "hoop_sidecar" "owned" {
+  name          = "owned"
+  configuration = ` + sidecarConfigV1 + `
+  owners        = ["ana@example.com", "ana@example.com"]
+}`,
+				ExpectError: regexp.MustCompile(`Duplicate Sidecar Owner`),
+			},
+			// Unknown element at plan time (terraform_data output) validates and applies cleanly.
+			{
+				Config: testProviderBlock + `
+resource "terraform_data" "late" {
+  input = "late@example.com"
+}
+resource "hoop_sidecar" "late_owned" {
+  name          = "late-owned"
+  configuration = ` + sidecarConfigV1 + `
+  owners        = [terraform_data.late.output]
+}`,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("hoop_sidecar.late_owned", "owners.#", "1"),
+					resource.TestCheckResourceAttr("hoop_sidecar.late_owned", "owners.0", "late@example.com"),
+				),
+			},
 			// Create with owners.
 			{
 				Config: testProviderBlock + `

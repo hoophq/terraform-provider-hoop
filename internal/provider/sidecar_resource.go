@@ -274,10 +274,21 @@ func (r *sidecarResource) ValidateConfig(ctx context.Context, req resource.Valid
 		}
 	}
 	if !data.Owners.IsNull() && !data.Owners.IsUnknown() {
-		var owners []string
+		var owners []types.String
 		resp.Diagnostics.Append(data.Owners.ElementsAs(ctx, &owners, false)...)
 		if !resp.Diagnostics.HasError() {
-			for i, raw := range owners {
+			seen := map[string]int{}
+			for i, elem := range owners {
+				if elem.IsUnknown() {
+					continue
+				}
+				if elem.IsNull() {
+					resp.Diagnostics.AddAttributeError(path.Root("owners").AtListIndex(i),
+						"Invalid Sidecar Owner Email",
+						"Owner email cannot be null.")
+					continue
+				}
+				raw := elem.ValueString()
 				email := strings.ToLower(strings.TrimSpace(raw))
 				addr, err := mail.ParseAddress(email)
 				if err != nil || addr.Address != email {
@@ -286,11 +297,25 @@ func (r *sidecarResource) ValidateConfig(ctx context.Context, req resource.Valid
 						fmt.Sprintf("Owner %q must be a bare email address.", raw))
 					continue
 				}
+				if raw != email {
+					resp.Diagnostics.AddAttributeError(path.Root("owners").AtListIndex(i),
+						"Sidecar Owner Email Must Be Normalized",
+						fmt.Sprintf("Owner %q must be lowercase with no surrounding whitespace (write %q).", raw, email))
+					continue
+				}
 				if len(email) > 255 {
 					resp.Diagnostics.AddAttributeError(path.Root("owners").AtListIndex(i),
 						"Sidecar Owner Email Too Long",
 						fmt.Sprintf("Owner %q is %d bytes, over the 255-byte limit.", raw, len(email)))
+					continue
 				}
+				if prev, dup := seen[email]; dup {
+					resp.Diagnostics.AddAttributeError(path.Root("owners").AtListIndex(i),
+						"Duplicate Sidecar Owner",
+						fmt.Sprintf("Owner %q duplicates owners[%d]. Remove the duplicate entry.", email, prev))
+					continue
+				}
+				seen[email] = i
 			}
 		}
 	}
