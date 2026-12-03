@@ -246,30 +246,32 @@ func (r *sidecarResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 func (r *sidecarResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
 	var data sidecarResourceModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() || data.Configuration.IsUnknown() {
+	if resp.Diagnostics.HasError() {
 		return
 	}
-	listeners := listenerProtocols(data.Configuration)
-	if !data.Configuration.IsNull() {
-		var doc map[string]json.RawMessage
-		if err := json.Unmarshal([]byte(data.Configuration.ValueString()), &doc); err != nil {
-			// The type's own validation reports the syntax error.
-			return
+	if !data.Configuration.IsUnknown() {
+		listeners := listenerProtocols(data.Configuration)
+		validConfig := true
+		if !data.Configuration.IsNull() {
+			var doc map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(data.Configuration.ValueString()), &doc); err != nil {
+				// The type's own validation reports the syntax error.
+				validConfig = false
+			} else if _, ok := doc[loadFromDiskKey]; ok {
+				resp.Diagnostics.AddAttributeError(path.Root("configuration"),
+					"load_from_disk Belongs in Its Own Attribute",
+					"Remove the load_from_disk key from configuration and set the load_from_disk attribute instead. "+
+						"The gateway only accepts a change to it through a separate call, which the attribute drives.")
+			}
 		}
-		if _, ok := doc[loadFromDiskKey]; ok {
-			resp.Diagnostics.AddAttributeError(path.Root("configuration"),
-				"load_from_disk Belongs in Its Own Attribute",
-				"Remove the load_from_disk key from configuration and set the load_from_disk attribute instead. "+
-					"The gateway only accepts a change to it through a separate call, which the attribute drives.")
-		}
-	}
-	if !data.SlackChannels.IsNull() && !data.SlackChannels.IsUnknown() {
-		for name := range data.SlackChannels.Elements() {
-			if _, ok := listeners[name]; !ok {
-				resp.Diagnostics.AddAttributeError(path.Root("slack_channels").AtMapKey(name),
-					"Slack Channels Name No Listener",
-					fmt.Sprintf("slack_channels names listener %q, and configuration has no listener with that name. "+
-						"The gateway refuses channels for a listener it does not have.", name))
+		if validConfig && !data.SlackChannels.IsNull() && !data.SlackChannels.IsUnknown() {
+			for name := range data.SlackChannels.Elements() {
+				if _, ok := listeners[name]; !ok {
+					resp.Diagnostics.AddAttributeError(path.Root("slack_channels").AtMapKey(name),
+						"Slack Channels Name No Listener",
+						fmt.Sprintf("slack_channels names listener %q, and configuration has no listener with that name. "+
+							"The gateway refuses channels for a listener it does not have.", name))
+				}
 			}
 		}
 	}
