@@ -154,6 +154,7 @@ type fakeSidecarGateway struct {
 	mu       sync.Mutex
 	byID     map[string]*hoop.Sidecar
 	channels map[string]map[string][]string
+	owners   map[string][]string
 	nextID   int
 	license  fakeLicense
 	// failSlack makes every slack channel write answer 500, the failure a
@@ -181,6 +182,7 @@ func newFakeSidecarGateway(t *testing.T) *fakeSidecarGateway {
 		rec:      &requestRecorder{},
 		byID:     map[string]*hoop.Sidecar{},
 		channels: map[string]map[string][]string{},
+		owners:   map[string][]string{},
 	}
 }
 
@@ -329,6 +331,37 @@ func (g *fakeSidecarGateway) handle(req *http.Request) (*http.Response, error) {
 		out := hoop.SidecarSlackChannels{Listeners: []hoop.SidecarListenerSlackChannels{}}
 		for name, ids := range g.channels[sc.ID] {
 			out.Listeners = append(out.Listeners, hoop.SidecarListenerSlackChannels{Name: name, Channels: ids})
+		}
+		return httpTestOk(http.StatusOK, out), nil
+
+	case strings.HasSuffix(req.URL.Path, "/owners"):
+		parts := strings.Split(req.URL.Path, "/")
+		sc := g.find(parts[len(parts)-2])
+		if sc == nil {
+			return httpTestErr(http.StatusNotFound, "sidecar not found"), nil
+		}
+		if req.Method == http.MethodPut {
+			var in struct {
+				Owners []string `json:"owners"`
+			}
+			if err := json.Unmarshal(body, &in); err != nil {
+				return httpTestErr(http.StatusBadRequest, "bad body: %v", err), nil
+			}
+			seen := map[string]bool{}
+			norm := []string{}
+			for _, raw := range in.Owners {
+				e := strings.ToLower(strings.TrimSpace(raw))
+				if seen[e] {
+					continue
+				}
+				seen[e] = true
+				norm = append(norm, e)
+			}
+			g.owners[sc.ID] = norm
+		}
+		out := hoop.SidecarOwners{Owners: []hoop.SidecarOwner{}}
+		for _, e := range g.owners[sc.ID] {
+			out.Owners = append(out.Owners, hoop.SidecarOwner{Email: e, Matched: true})
 		}
 		return httpTestOk(http.StatusOK, out), nil
 	}
