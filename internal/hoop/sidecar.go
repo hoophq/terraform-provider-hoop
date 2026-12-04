@@ -104,6 +104,20 @@ type SidecarListenerSlackChannels struct {
 	Channels []string `json:"channels"`
 }
 
+// SidecarOwners is the wire form of GET and PUT /sidecars/{nameOrID}/owners.
+type SidecarOwners struct {
+	Owners []SidecarOwner `json:"owners"`
+}
+
+type SidecarOwner struct {
+	Email   string `json:"email"`
+	Matched bool   `json:"matched"`
+}
+
+type sidecarOwnersRequest struct {
+	Owners []string `json:"owners"`
+}
+
 func sidecarPath(nameOrID string) string {
 	return "/sidecars/" + url.PathEscape(nameOrID)
 }
@@ -254,4 +268,51 @@ func decodeSlackChannels(body io.Reader) (map[string][]string, error) {
 		channels[l.Name] = l.Channels
 	}
 	return channels, nil
+}
+
+// GetSidecarOwners returns the ordered owner emails configured on a sidecar.
+func (c *Client) GetSidecarOwners(nameOrID string) ([]string, error) {
+	req, err := c.newRequest("GET", sidecarPath(nameOrID)+"/owners", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.send(req, http.StatusOK)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	return decodeSidecarOwners(resp.Body)
+}
+
+// SetSidecarOwners replaces the owner emails of a sidecar. An empty slice clears them.
+func (c *Client) SetSidecarOwners(nameOrID string, owners []string) ([]string, error) {
+	if owners == nil {
+		owners = []string{}
+	}
+	body, err := json.Marshal(sidecarOwnersRequest{Owners: owners})
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal sidecar owners, reason=%v", err)
+	}
+	req, err := c.newRequest("PUT", sidecarPath(nameOrID)+"/owners", body)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.send(req, http.StatusOK)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	return decodeSidecarOwners(resp.Body)
+}
+
+func decodeSidecarOwners(body io.Reader) ([]string, error) {
+	var out SidecarOwners
+	if err := json.NewDecoder(body).Decode(&out); err != nil {
+		return nil, fmt.Errorf("failed decoding sidecar owners, reason=%v", err)
+	}
+	emails := make([]string, 0, len(out.Owners))
+	for _, o := range out.Owners {
+		emails = append(emails, o.Email)
+	}
+	return emails, nil
 }

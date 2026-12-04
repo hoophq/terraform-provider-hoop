@@ -37,6 +37,9 @@ resource "hoop_sidecar" "payments" {
   slack_channels = {
     appdb = ["C0123456789"]
   }
+
+  # Optional list of owner emails for sidecar owner approvals.
+  owners = ["ana@example.com"]
 }
 
 # A document kept as the YAML file you already deploy converts with
@@ -59,6 +62,7 @@ output "payments_sidecar_token" {
 
 - `configuration` (String) The sidecar configuration document as a JSON object, in the schema of the sidecar config file: `listeners`, `admin`, `audit` and so on. `jsonencode(yamldecode(file("sidecar.yaml")))` converts an existing file. The gateway drops zero values from the stored document; the plan compares past them, so `""`, `0`, `false` and empty blocks are harmless. The exception is the first plan after an import, which shows them as added; that apply changes nothing on the gateway. Omit the attribute to store an empty document; the sidecar then refuses to start until one is set. Do not put `load_from_disk` here; use the attribute.
 - `load_from_disk` (Boolean) When true the sidecar runs its own config file and the control plane serves only the license. A switch in either direction detaches every rule bound to the sidecar: rules imported from its file that nothing else uses are deleted, the rest unbound. The plan warns, the apply lists them. Switching it off also clears the stored document before `configuration` is written.
+- `owners` (List of String) Ordered list of owner email addresses for the sidecar (`PUT /api/sidecars/{nameOrID}/owners`). Leave the attribute out to keep owners managed outside Terraform (for example by a pod reconciler); declaring it writes the list on every apply, and removing a declared value clears all owners.
 - `slack_channels` (Map of List of String) Slack channel ids per listener name, where that listener's reviews are posted. Every key must be a listener of `configuration`, with at least one channel. A listener left out uses the organization's default channel. Leave the attribute out to keep channels set outside Terraform; removing a declared value clears every listener it named.
 
 ### Read-Only

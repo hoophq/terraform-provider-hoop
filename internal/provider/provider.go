@@ -241,6 +241,7 @@ func (p *hoopProvider) Resources(_ context.Context) []func() resource.Resource {
 		NewFeatureFlagResource,
 		NewServerAuthConfigResource,
 		NewServerMiscConfigResource,
+		NewSCIMTokenResource,
 	}
 }
 

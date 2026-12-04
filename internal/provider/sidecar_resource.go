@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/mail"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
@@ -40,6 +41,7 @@ type sidecarResourceModel struct {
 	Configuration sidecarConfigValue `tfsdk:"configuration"`
 	LoadFromDisk  types.Bool         `tfsdk:"load_from_disk"`
 	SlackChannels types.Map          `tfsdk:"slack_channels"`
+	Owners        types.List         `tfsdk:"owners"`
 	Token         types.String       `tfsdk:"token"`
 	BoundRules    types.List         `tfsdk:"bound_rules"`
 
@@ -161,6 +163,16 @@ func (r *sidecarResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 					mapvalidator.ValueListsAre(listvalidator.SizeAtLeast(1)),
 				},
 			},
+			"owners": schema.ListAttribute{
+				Description: "Ordered list of owner email addresses for the sidecar (`PUT /api/sidecars/{nameOrID}/owners`). " +
+					"Leave the attribute out to keep owners managed outside Terraform (for example by a pod reconciler); " +
+					"declaring it writes the list on every apply, and removing a declared value clears all owners.",
+				ElementType: types.StringType,
+				Optional:    true,
+				Validators: []validator.List{
+					listvalidator.SizeAtMost(20),
+				},
+			},
 			"token": schema.StringAttribute{
 				Description: "The token the sidecar sends in `hoop-sidecar-token`. The gateway shows it once, at " +
 					"creation, and stores a hash, so it lives only in this state. Empty on an imported sidecar.",
@@ -234,32 +246,79 @@ func (r *sidecarResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 func (r *sidecarResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
 	var data sidecarResourceModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() || data.Configuration.IsUnknown() {
+	if resp.Diagnostics.HasError() {
 		return
 	}
-	listeners := listenerProtocols(data.Configuration)
-	if !data.Configuration.IsNull() {
-		var doc map[string]json.RawMessage
-		if err := json.Unmarshal([]byte(data.Configuration.ValueString()), &doc); err != nil {
-			// The type's own validation reports the syntax error.
-			return
+	if !data.Configuration.IsUnknown() {
+		listeners := listenerProtocols(data.Configuration)
+		validConfig := true
+		if !data.Configuration.IsNull() {
+			var doc map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(data.Configuration.ValueString()), &doc); err != nil {
+				// The type's own validation reports the syntax error.
+				validConfig = false
+			} else if _, ok := doc[loadFromDiskKey]; ok {
+				resp.Diagnostics.AddAttributeError(path.Root("configuration"),
+					"load_from_disk Belongs in Its Own Attribute",
+					"Remove the load_from_disk key from configuration and set the load_from_disk attribute instead. "+
+						"The gateway only accepts a change to it through a separate call, which the attribute drives.")
+			}
 		}
-		if _, ok := doc[loadFromDiskKey]; ok {
-			resp.Diagnostics.AddAttributeError(path.Root("configuration"),
-				"load_from_disk Belongs in Its Own Attribute",
-				"Remove the load_from_disk key from configuration and set the load_from_disk attribute instead. "+
-					"The gateway only accepts a change to it through a separate call, which the attribute drives.")
+		if validConfig && !data.SlackChannels.IsNull() && !data.SlackChannels.IsUnknown() {
+			for name := range data.SlackChannels.Elements() {
+				if _, ok := listeners[name]; !ok {
+					resp.Diagnostics.AddAttributeError(path.Root("slack_channels").AtMapKey(name),
+						"Slack Channels Name No Listener",
+						fmt.Sprintf("slack_channels names listener %q, and configuration has no listener with that name. "+
+							"The gateway refuses channels for a listener it does not have.", name))
+				}
+			}
 		}
 	}
-	if data.SlackChannels.IsNull() || data.SlackChannels.IsUnknown() {
-		return
-	}
-	for name := range data.SlackChannels.Elements() {
-		if _, ok := listeners[name]; !ok {
-			resp.Diagnostics.AddAttributeError(path.Root("slack_channels").AtMapKey(name),
-				"Slack Channels Name No Listener",
-				fmt.Sprintf("slack_channels names listener %q, and configuration has no listener with that name. "+
-					"The gateway refuses channels for a listener it does not have.", name))
+	if !data.Owners.IsNull() && !data.Owners.IsUnknown() {
+		var owners []types.String
+		resp.Diagnostics.Append(data.Owners.ElementsAs(ctx, &owners, false)...)
+		if !resp.Diagnostics.HasError() {
+			seen := map[string]int{}
+			for i, elem := range owners {
+				if elem.IsUnknown() {
+					continue
+				}
+				if elem.IsNull() {
+					resp.Diagnostics.AddAttributeError(path.Root("owners").AtListIndex(i),
+						"Invalid Sidecar Owner Email",
+						"Owner email cannot be null.")
+					continue
+				}
+				raw := elem.ValueString()
+				email := strings.ToLower(strings.TrimSpace(raw))
+				addr, err := mail.ParseAddress(email)
+				if err != nil || addr.Address != email {
+					resp.Diagnostics.AddAttributeError(path.Root("owners").AtListIndex(i),
+						"Invalid Sidecar Owner Email",
+						fmt.Sprintf("Owner %q must be a bare email address.", raw))
+					continue
+				}
+				if raw != email {
+					resp.Diagnostics.AddAttributeError(path.Root("owners").AtListIndex(i),
+						"Sidecar Owner Email Must Be Normalized",
+						fmt.Sprintf("Owner %q must be lowercase with no surrounding whitespace (write %q).", raw, email))
+					continue
+				}
+				if len(email) > 255 {
+					resp.Diagnostics.AddAttributeError(path.Root("owners").AtListIndex(i),
+						"Sidecar Owner Email Too Long",
+						fmt.Sprintf("Owner %q is %d bytes, over the 255-byte limit.", raw, len(email)))
+					continue
+				}
+				if prev, dup := seen[email]; dup {
+					resp.Diagnostics.AddAttributeError(path.Root("owners").AtListIndex(i),
+						"Duplicate Sidecar Owner",
+						fmt.Sprintf("Owner %q duplicates owners[%d]. Remove the duplicate entry.", email, prev))
+					continue
+				}
+				seen[email] = i
+			}
 		}
 	}
 }
@@ -469,18 +528,50 @@ func (r *sidecarResource) readSidecarInto(ctx context.Context, model *sidecarRes
 
 	if model.SlackChannels.IsNull() {
 		model.SlackChannels = types.MapNull(slackChannelsElementType)
+	} else {
+		channels, err := r.client.GetSidecarSlackChannels(sc.ID)
+		if err != nil {
+			diags.AddError("Error Reading Sidecar Slack Channels",
+				fmt.Sprintf("Failed reading the slack channels of sidecar %q: %v", sc.Name, err))
+			return diags
+		}
+		value, d := types.MapValueFrom(ctx, slackChannelsElementType, channels)
+		diags.Append(d...)
+		model.SlackChannels = value
+	}
+
+	if model.Owners.IsNull() {
+		model.Owners = types.ListNull(types.StringType)
 		return diags
 	}
-	channels, err := r.client.GetSidecarSlackChannels(sc.ID)
+	owners, err := r.client.GetSidecarOwners(sc.ID)
 	if err != nil {
-		diags.AddError("Error Reading Sidecar Slack Channels",
-			fmt.Sprintf("Failed reading the slack channels of sidecar %q: %v", sc.Name, err))
+		diags.AddError("Error Reading Sidecar Owners",
+			fmt.Sprintf("Failed reading the owners of sidecar %q: %v", sc.Name, err))
 		return diags
 	}
-	value, d := types.MapValueFrom(ctx, slackChannelsElementType, channels)
+	ownerList, d := types.ListValueFrom(ctx, types.StringType, owners)
 	diags.Append(d...)
-	model.SlackChannels = value
+	model.Owners = ownerList
 	return diags
+}
+
+// ownersForWrite decides whether PUT /owners should run and with which list.
+// Undeclared in both plan and prior state means Terraform does not own the
+// field; removing a declared value sends an empty list to clear it.
+func ownersForWrite(ctx context.Context, plan, prior types.List) ([]string, bool, diag.Diagnostics) {
+	if plan.IsNull() || plan.IsUnknown() {
+		if prior.IsNull() {
+			return nil, false, nil
+		}
+		return []string{}, true, nil
+	}
+	out := []string{}
+	diags := plan.ElementsAs(ctx, &out, false)
+	if diags.HasError() {
+		return nil, false, diags
+	}
+	return out, true, diags
 }
 
 // slackChannelsForWrite builds the PUT body. The gateway leaves out listeners
@@ -558,6 +649,23 @@ func (r *sidecarResource) Create(ctx context.Context, req resource.CreateRequest
 				msg += ". The sidecar was removed again; fix the channels and apply"
 			}
 			resp.Diagnostics.AddError("Error Setting Sidecar Slack Channels", msg)
+			return
+		}
+	}
+	owners, writeOwners, ownerDiags := ownersForWrite(ctx, plan.Owners, types.ListNull(types.StringType))
+	resp.Diagnostics.Append(ownerDiags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if writeOwners {
+		if _, err := r.client.SetSidecarOwners(created.ID, owners); err != nil {
+			msg := fmt.Sprintf("The sidecar %q was created, but its owners failed: %v", created.Name, err)
+			if derr := r.client.DeleteSidecar(created.ID); derr != nil {
+				msg += fmt.Sprintf(". Removing the sidecar again failed too: %v. Import it with `terraform import` or delete it in the control plane", derr)
+			} else {
+				msg += ". The sidecar was removed again; fix the owners and apply"
+			}
+			resp.Diagnostics.AddError("Error Setting Sidecar Owners", msg)
 			return
 		}
 	}
@@ -645,6 +753,18 @@ func (r *sidecarResource) Update(ctx context.Context, req resource.UpdateRequest
 		if _, err := r.client.SetSidecarSlackChannels(id, channels); err != nil {
 			resp.Diagnostics.AddError("Error Setting Sidecar Slack Channels",
 				fmt.Sprintf("Failed to set the slack channels of sidecar %q: %v", plan.Name.ValueString(), err))
+			return
+		}
+	}
+	owners, writeOwners, ownerDiags := ownersForWrite(ctx, plan.Owners, state.Owners)
+	resp.Diagnostics.Append(ownerDiags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if writeOwners {
+		if _, err := r.client.SetSidecarOwners(id, owners); err != nil {
+			resp.Diagnostics.AddError("Error Setting Sidecar Owners",
+				fmt.Sprintf("Failed to set the owners of sidecar %q: %v", plan.Name.ValueString(), err))
 			return
 		}
 	}

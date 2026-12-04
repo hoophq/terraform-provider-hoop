@@ -22,6 +22,9 @@ resource "hoop_sidecar" "payments" {
   slack_channels = {
     appdb = ["C0123456789"]
   }
+
+  # Optional list of owner emails for sidecar owner approvals.
+  owners = ["ana@example.com"]
 }
 
 # A document kept as the YAML file you already deploy converts with
