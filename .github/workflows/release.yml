@@ -25,7 +25,6 @@ jobs:
         with:
           go-version-file: 'go.mod'
           cache: true
-          go-version: '1.26.12'
       - name: Test
         run: make test
       - name: Import GPG key
