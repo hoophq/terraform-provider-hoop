@@ -3,9 +3,13 @@
 package provider
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"regexp"
+	"sort"
 	"testing"
 
 	"github.com/hashicorp/go-uuid"
@@ -36,6 +40,7 @@ func createFakeConnectionTestServerWithStore() (clientFunc, map[string]*hoop.Con
 				return httpTestErr(http.StatusConflict, `connection with name %q already exists`, reqConn.Name), nil
 			}
 			reqConn.ID, _ = uuid.GenerateUUID()
+			sort.Strings(reqConn.Attributes)
 			store[reqConn.Name] = &reqConn
 			return httpTestOk(http.StatusCreated, reqConn), nil
 		case http.MethodDelete:
@@ -60,6 +65,7 @@ func createFakeConnectionTestServerWithStore() (clientFunc, map[string]*hoop.Con
 				return httpTestErr(http.StatusNotFound, `connection with name %q not found`, reqConn.Name), nil
 			}
 			reqConn.ID = existentConn.ID // keep the same ID
+			sort.Strings(reqConn.Attributes)
 			store[reqConn.Name] = &reqConn
 			return httpTestOk(http.StatusOK, reqConn), nil
 		}
@@ -105,6 +111,9 @@ resource "hoop_connection" "bash" {
     "PHONE_NUMBER"
   ]
 
+  attributes = ["production", "sensitive"]
+  resource_name = "bash_resource"
+
   access_mode_runbooks = "enabled"
   access_mode_exec = "enabled"
   access_mode_connect = "disabled"
@@ -125,6 +134,10 @@ resource "hoop_connection" "bash" {
 					resource.TestCheckResourceAttr("hoop_connection.bash", "reviewers.0", "admin"),
 					resource.TestCheckResourceAttr("hoop_connection.bash", "redact_types.0", "EMAIL_ADDRESS"),
 					resource.TestCheckResourceAttr("hoop_connection.bash", "redact_types.1", "PHONE_NUMBER"),
+					resource.TestCheckResourceAttr("hoop_connection.bash", "attributes.#", "2"),
+					resource.TestCheckTypeSetElemAttr("hoop_connection.bash", "attributes.*", "production"),
+					resource.TestCheckTypeSetElemAttr("hoop_connection.bash", "attributes.*", "sensitive"),
+					resource.TestCheckResourceAttr("hoop_connection.bash", "resource_name", "bash_resource"),
 					resource.TestCheckResourceAttr("hoop_connection.bash", "access_mode_runbooks", "enabled"),
 					resource.TestCheckResourceAttr("hoop_connection.bash", "access_mode_exec", "enabled"),
 					resource.TestCheckResourceAttr("hoop_connection.bash", "access_mode_connect", "disabled"),
@@ -154,6 +167,9 @@ resource "hoop_connection" "bash" {
 	"-x"
   ]
 
+  attributes = ["production"]
+  resource_name = "updated_bash_resource"
+
   access_mode_runbooks = "disabled"
   access_mode_exec = "enabled"
   access_mode_connect = "disabled"
@@ -165,6 +181,9 @@ resource "hoop_connection" "bash" {
 					resource.TestCheckResourceAttr("hoop_connection.bash", "type", "custom"),
 					resource.TestCheckResourceAttr("hoop_connection.bash", "command.0", "/bin/bash"),
 					resource.TestCheckResourceAttr("hoop_connection.bash", "command.1", "-x"),
+					resource.TestCheckResourceAttr("hoop_connection.bash", "attributes.#", "1"),
+					resource.TestCheckTypeSetElemAttr("hoop_connection.bash", "attributes.*", "production"),
+					resource.TestCheckResourceAttr("hoop_connection.bash", "resource_name", "updated_bash_resource"),
 					resource.TestCheckResourceAttr("hoop_connection.bash", "access_mode_runbooks", "disabled"),
 					resource.TestCheckResourceAttr("hoop_connection.bash", "access_mode_exec", "enabled"),
 					resource.TestCheckResourceAttr("hoop_connection.bash", "access_mode_connect", "disabled"),
@@ -180,6 +199,7 @@ resource "hoop_connection" "bash" {
 				ImportStateVerify:                    true,
 				ImportStateVerifyIdentifierAttribute: "name",
 				ImportStateId:                        "bash",
+				ImportStateVerifyIgnore:              []string{"attributes"},
 			},
 		},
 	})
@@ -212,6 +232,8 @@ resource "hoop_connection" "bash" {
   tags = { "environment" = "development" }
   secrets = { "envvar:MYENV" = "value" }
   guardrail_rules = [ "rule1" ]
+  attributes = [ "prod" ]
+  resource_name = "test_resource"
 
   access_mode_runbooks = "enabled"
   access_mode_exec = "enabled"
@@ -238,6 +260,214 @@ resource "hoop_connection" "bash" {
   access_schema = "enabled"
 }
 `,
+			},
+		},
+	})
+}
+
+// TestConnectionResourceAttributesIgnoreOrder: the gateway answers attribute
+// names sorted, so a configuration that writes them in another order plans no
+// change.
+func TestConnectionResourceAttributesIgnoreOrder(t *testing.T) {
+	config := func(attributes string) string {
+		return `
+provider "hoop" {
+  api_key = "orgid|hash"
+  api_url = "http://localhost:8009/api"
+}
+
+resource "hoop_connection" "bash" {
+  name       = "bash"
+  type       = "custom"
+  agent_id   = "75122bce-f957-49eb-a812-2ab60977cd9f"
+  attributes = ` + attributes + `
+
+  access_mode_runbooks = "enabled"
+  access_mode_exec    = "enabled"
+  access_mode_connect = "enabled"
+  access_schema       = "enabled"
+}
+`
+	}
+	resource.Test(t, resource.TestCase{
+		IsUnitTest: true,
+		ProtoV6ProviderFactories: map[string]func() (tfprotov6.ProviderServer, error){
+			"hoop": providerserver.NewProtocol6WithError(New("test", createFakeConnectionTestServer())()),
+		},
+		Steps: []resource.TestStep{
+			{Config: config(`["postgres-rw", "ai-session-analyzer"]`)},
+			{
+				Config:   config(`["ai-session-analyzer", "postgres-rw"]`),
+				PlanOnly: true,
+			},
+		},
+	})
+}
+
+// TestConnectionResourceClearsDeclaredAttributes: removing a declared attributes
+// value unlinks the attributes, while leaving attributes out keeps the links
+// made elsewhere, as the guardrail test below checks.
+func TestConnectionResourceClearsDeclaredAttributes(t *testing.T) {
+	client, store := createFakeConnectionTestServerWithStore()
+	config := func(attributes string) string {
+		return `
+provider "hoop" {
+  api_key = "orgid|hash"
+  api_url = "http://localhost:8009/api"
+}
+
+resource "hoop_connection" "bash" {
+  name       = "bash"
+  type       = "custom"
+  agent_id   = "75122bce-f957-49eb-a812-2ab60977cd9f"
+  command    = ["/bin/bash"]` + attributes + `
+
+  access_mode_runbooks = "enabled"
+  access_mode_exec    = "enabled"
+  access_mode_connect = "enabled"
+  access_schema       = "enabled"
+}
+`
+	}
+	resource.Test(t, resource.TestCase{
+		IsUnitTest: true,
+		ProtoV6ProviderFactories: map[string]func() (tfprotov6.ProviderServer, error){
+			"hoop": providerserver.NewProtocol6WithError(New("test", client)()),
+		},
+		Steps: []resource.TestStep{
+			{
+				Config: config("\n  attributes = [\"prod\"]"),
+				Check: func(*terraform.State) error {
+					if got := store["bash"].Attributes; len(got) != 1 || got[0] != "prod" {
+						return fmt.Errorf("attributes after create: got %v, want [prod]", got)
+					}
+					return nil
+				},
+			},
+			{
+				Config: config(""),
+				Check: func(*terraform.State) error {
+					if got := store["bash"].Attributes; len(got) != 0 {
+						return fmt.Errorf("attributes after removing the declared value: got %v, want none", got)
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
+// TestConnectionResourceComputesOmittedResourceName: a configuration that
+// leaves resource_name out sends no key, takes the resource the gateway
+// assigns, and keeps it across updates.
+func TestConnectionResourceComputesOmittedResourceName(t *testing.T) {
+	base, store := createFakeConnectionTestServerWithStore()
+	// The gateway assigns the resource when the request does not name one.
+	client := clientFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method != http.MethodPost && req.Method != http.MethodPut {
+			return base(req)
+		}
+		var body map[string]any
+		raw, err := io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(raw, &body); err != nil {
+			return nil, err
+		}
+		_, sent := body["resource_name"]
+		if req.Method == http.MethodPost && sent {
+			// Fails the create when the provider sends the key for an omitted
+			// attribute, even as "".
+			return httpTestErr(http.StatusBadRequest, `resource_name sent on create although the configuration omits it`), nil
+		}
+		if v, _ := body["resource_name"].(string); v == "" {
+			body["resource_name"] = "gateway-resource"
+			if raw, err = json.Marshal(body); err != nil {
+				return nil, err
+			}
+		}
+		req.Body = io.NopCloser(bytes.NewReader(raw))
+		req.ContentLength = int64(len(raw))
+		return base(req)
+	})
+	config := func(command string) string {
+		return `
+provider "hoop" {
+  api_key = "orgid|hash"
+  api_url = "http://localhost:8009/api"
+}
+
+resource "hoop_connection" "bash" {
+  name     = "bash"
+  type     = "custom"
+  agent_id = "75122bce-f957-49eb-a812-2ab60977cd9f"
+  command  = ["` + command + `"]
+
+  access_mode_runbooks = "enabled"
+  access_mode_exec    = "enabled"
+  access_mode_connect = "enabled"
+  access_schema       = "enabled"
+}
+`
+	}
+	resource.Test(t, resource.TestCase{
+		IsUnitTest: true,
+		ProtoV6ProviderFactories: map[string]func() (tfprotov6.ProviderServer, error){
+			"hoop": providerserver.NewProtocol6WithError(New("test", client)()),
+		},
+		Steps: []resource.TestStep{
+			{
+				Config: config("/bin/bash"),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("hoop_connection.bash", "resource_name", "gateway-resource"),
+				),
+			},
+			{
+				Config: config("sh"),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("hoop_connection.bash", "resource_name", "gateway-resource"),
+					func(*terraform.State) error {
+						if got := store["bash"].ResourceName; got != "gateway-resource" {
+							return fmt.Errorf("resource_name after the update: got %q, want gateway-resource", got)
+						}
+						return nil
+					},
+				),
+			},
+		},
+	})
+}
+
+// TestConnectionResourceRejectsEmptyAttributes: an empty attributes set is
+// refused at plan, the same as the other link lists.
+func TestConnectionResourceRejectsEmptyAttributes(t *testing.T) {
+	resource.Test(t, resource.TestCase{
+		IsUnitTest: true,
+		ProtoV6ProviderFactories: map[string]func() (tfprotov6.ProviderServer, error){
+			"hoop": providerserver.NewProtocol6WithError(New("test", createFakeConnectionTestServer())()),
+		},
+		Steps: []resource.TestStep{
+			{
+				Config: `
+provider "hoop" {
+  api_key = "orgid|hash"
+  api_url = "http://localhost:8009/api"
+}
+
+resource "hoop_connection" "bash" {
+  name       = "bash"
+  type       = "custom"
+  agent_id   = "75122bce-f957-49eb-a812-2ab60977cd9f"
+  attributes = []
+
+  access_mode_runbooks = "enabled"
+  access_mode_exec    = "enabled"
+  access_mode_connect = "enabled"
+  access_schema       = "enabled"
+}
+`,
+				ExpectError: regexp.MustCompile(`at least 1`),
 			},
 		},
 	})
@@ -292,8 +522,8 @@ resource "hoop_connection" "bash" {
 					if got := store["bash"].GuardRailRules; len(got) != 1 || got[0] != "guardrail-1" {
 						return fmt.Errorf("guardrail_rules after the update: got %v, want [guardrail-1]", got)
 					}
-					// The resource has no attributes attribute, and the
-					// gateway reads an absent key as none.
+					// attributes is left out of the configuration, so the
+					// update writes back the links the gateway stores.
 					if got := store["bash"].Attributes; len(got) != 1 || got[0] != "pci" {
 						return fmt.Errorf("attributes after the update: got %v, want [pci]", got)
 					}

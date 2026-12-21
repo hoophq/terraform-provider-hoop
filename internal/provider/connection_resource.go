@@ -47,6 +47,8 @@ type connectionResourceModel struct {
 	AccessSchema        types.String `tfsdk:"access_schema"`
 	GuardRailRules      types.List   `tfsdk:"guardrail_rules"`
 	JiraIssueTemplateID types.String `tfsdk:"jira_issue_template_id"`
+	Attributes          types.Set    `tfsdk:"attributes"`
+	ResourceName        types.String `tfsdk:"resource_name"`
 }
 
 // connectionResource is the data source implementation.
@@ -159,6 +161,26 @@ func (r *connectionResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				Optional:    true,
 				Validators:  NonEmptyStringValidator,
 			},
+			"attributes": schema.SetAttribute{
+				Description: "Attribute names this connection is associated with. Leave the attribute out to keep " +
+					"attribute links made outside this resource, such as on the attribute itself or through " +
+					"`hoop_guardrail` or `hoop_access_request_rule`; removing a declared value unlinks them. " +
+					"Manage each link from one side only.",
+				Optional:    true,
+				ElementType: types.StringType,
+				Validators:  NonEmptySetValidator,
+			},
+			"resource_name": schema.StringAttribute{
+				Description: "The resource this connection belongs to. The gateway creates the resource if it does not " +
+					"exist. Leave the attribute out to accept the resource the gateway assigns; removing a declared " +
+					"value keeps the current resource.",
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
+				Validators: NonEmptyStringValidator,
+			},
 		},
 	}
 }
@@ -228,6 +250,15 @@ func (r *connectionResource) Create(ctx context.Context, req resource.CreateRequ
 
 	// Map response body to schema and populate Computed attribute values
 	plan.ID = types.StringValue(connection.ID)
+	// resource_name is computed when left out, so the state takes what the
+	// gateway assigned. A declared value is already in the plan and stays as
+	// written.
+	if plan.ResourceName.IsUnknown() {
+		plan.ResourceName = types.StringNull()
+		if connection.ResourceName != "" {
+			plan.ResourceName = types.StringValue(connection.ResourceName)
+		}
+	}
 
 	// Set state to fully populated data
 	diags = resp.State.Set(ctx, &plan)
@@ -258,10 +289,10 @@ func (r *connectionResource) Update(ctx context.Context, req resource.UpdateRequ
 
 	// The update replaces the whole connection, links included, so what this
 	// resource does not manage goes back as the gateway stores it. Attribute
-	// links always do: the resource has no attribute for them, and an absent
-	// key would unlink every attribute set in the UI. An undeclared
-	// guardrail_rules does too, or it would unlink the guardrails bound
-	// through hoop_guardrail; removing a declared value still clears it.
+	// links are kept the same way when attributes is left out: an absent key
+	// would unlink every attribute set in the UI or on the attribute itself.
+	// An undeclared guardrail_rules does too, or it would unlink the guardrails
+	// bound through hoop_guardrail; removing a declared value still clears it.
 	var prior connectionResourceModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
 	if resp.Diagnostics.HasError() {
@@ -275,7 +306,9 @@ func (r *connectionResource) Update(ctx context.Context, req resource.UpdateRequ
 		)
 		return
 	}
-	reqConn.Attributes = stored.Attributes
+	if plan.Attributes.IsNull() && prior.Attributes.IsNull() {
+		reqConn.Attributes = orEmpty(stored.Attributes)
+	}
 	if plan.GuardRailRules.IsNull() && prior.GuardRailRules.IsNull() {
 		reqConn.GuardRailRules = stored.GuardRailRules
 	}
@@ -434,6 +467,16 @@ func toConnectionResourceModel(ctx context.Context, state connectionResourceMode
 		state.JiraIssueTemplateID = types.StringNull()
 	}
 
+	state.Attributes, diags = fromApiOwnedStringSet(ctx, state.Attributes, obj.Attributes)
+	if diags.HasError() {
+		return nil, diags
+	}
+
+	state.ResourceName = types.StringValue(obj.ResourceName)
+	if state.ResourceName.ValueString() == "" {
+		state.ResourceName = types.StringNull()
+	}
+
 	return &state, nil
 }
 
@@ -454,6 +497,10 @@ func toConnectionHoopAPI(ctx context.Context, obj connectionResourceModel) (conn
 	if diags.HasError() {
 		return
 	}
+	attributes, diags := toApiStringSet(ctx, obj.Attributes)
+	if diags.HasError() {
+		return
+	}
 
 	var connectionTags map[string]string
 	diags = obj.Tags.ElementsAs(ctx, &connectionTags, false)
@@ -467,7 +514,7 @@ func toConnectionHoopAPI(ctx context.Context, obj connectionResourceModel) (conn
 		return conn, diags
 	}
 
-	return hoop.Connection{
+	conn = hoop.Connection{
 		Name:                obj.Name.ValueString(),
 		Command:             command,
 		Type:                obj.Type.ValueString(),
@@ -484,7 +531,11 @@ func toConnectionHoopAPI(ctx context.Context, obj connectionResourceModel) (conn
 		AccessSchema:        obj.AccessSchema.ValueString(),
 		GuardRailRules:      guardRailRules,
 		JiraIssueTemplateID: obj.JiraIssueTemplateID.ValueString(),
-	}, nil
+		Attributes:          attributes,
+		ResourceName:        obj.ResourceName.ValueString(),
+	}
+
+	return conn, nil
 }
 
 func convertListToStringSlice(ctx context.Context, list types.List) ([]string, diag.Diagnostics) {

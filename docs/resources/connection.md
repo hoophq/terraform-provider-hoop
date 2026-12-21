@@ -78,10 +78,12 @@ resource "hoop_connection" "bash" {
 
 ### Optional
 
+- `attributes` (Set of String) Attribute names this connection is associated with. Leave the attribute out to keep attribute links made outside this resource, such as on the attribute itself or through `hoop_guardrail` or `hoop_access_request_rule`; removing a declared value unlinks them. Manage each link from one side only.
 - `command` (List of String) The command entrypoint that will be executed for one off executions. Each command argument should be a separate entry in the list.
 - `guardrail_rules` (List of String) A list of guardrail rule ids to be applied to the connection. Leave the attribute out to keep guardrails linked outside this resource, such as through `hoop_guardrail`'s `connection_ids`; removing a declared value unlinks them. Manage each link from one side only.
 - `jira_issue_template_id` (String) The ID of the Jira issue template to be used for the connection.
 - `redact_types` (List of String, Deprecated) A list of redact types, these values are dependent of which DLP provider is being used.
+- `resource_name` (String) The resource this connection belongs to. The gateway creates the resource if it does not exist. Leave the attribute out to accept the resource the gateway assigns; removing a declared value keeps the current resource.
 - `reviewers` (List of String) A list of approver groups that are allowed to approve a session.
 - `secrets` (Map of String, Sensitive) A map of secrets to be used by the connection. The key must have the prefix `envvar:KEY_NAME` or `filesystem:KEY_NAME`. These prefixes indicate how the secret will be used on runtime.
 - `subtype` (String) The subtype of the connection resource.

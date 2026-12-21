@@ -8,6 +8,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework-validators/float64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/mapvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hoophq/terraform-provider-hoop/internal/hoop"
@@ -16,6 +17,13 @@ import (
 var NonEmptyListValidator = []validator.List{
 	listvalidator.SizeAtLeast(1),
 	listvalidator.ValueStringsAre(
+		stringvalidator.LengthAtLeast(1),
+	),
+}
+
+var NonEmptySetValidator = []validator.Set{
+	setvalidator.SizeAtLeast(1),
+	setvalidator.ValueStringsAre(
 		stringvalidator.LengthAtLeast(1),
 	),
 }

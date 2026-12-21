@@ -27,11 +27,14 @@ type Connection struct {
 	AccessModeConnect  string            `json:"access_mode_connect"`
 	AccessSchema       string            `json:"access_schema"`
 	GuardRailRules     []string          `json:"guardrail_rules"`
-	// Attributes is read only to be written back: the gateway replaces a
-	// connection's attribute links on every write and reads an absent key as
-	// none, and the resource does not manage them.
-	Attributes          []string `json:"attributes,omitempty"`
+	// Attributes is always sent, even as [], because the gateway replaces a
+	// connection's attribute links on every write. An absent key would unlink
+	// them, so a caller that must keep the links writes back what it read.
+	Attributes          []string `json:"attributes"`
 	JiraIssueTemplateID string   `json:"jira_issue_template_id"`
+	// ResourceName is omitted when empty so the gateway assigns the resource
+	// itself, which the resource reads back into state.
+	ResourceName string `json:"resource_name,omitempty"`
 }
 
 func (c *Client) GetConnection(name string) (*Connection, error) {
