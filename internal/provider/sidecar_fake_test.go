@@ -164,6 +164,9 @@ type fakeSidecarGateway struct {
 	// for what changes between plan and apply: a bound rule destroyed earlier
 	// in the same apply, or another actor binding one.
 	beforePut func(sc *hoop.Sidecar)
+	// ignoreRequired answers as a gateway older than required_rules: it
+	// accepts the key and stores nothing.
+	ignoreRequired bool
 }
 
 // bind records a rule binding the way the rule API would, so the next read
@@ -278,8 +281,9 @@ func (g *fakeSidecarGateway) handle(req *http.Request) (*http.Response, error) {
 	switch {
 	case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/sidecars"):
 		var in struct {
-			Name          string          `json:"name"`
-			Configuration json.RawMessage `json:"configuration"`
+			Name          string                    `json:"name"`
+			Configuration json.RawMessage           `json:"configuration"`
+			RequiredRules []hoop.SidecarRuleBinding `json:"required_rules"`
 		}
 		if err := json.Unmarshal(body, &in); err != nil {
 			return httpTestErr(http.StatusBadRequest, "bad body: %v", err), nil
@@ -293,6 +297,9 @@ func (g *fakeSidecarGateway) handle(req *http.Request) (*http.Response, error) {
 			cfg = json.RawMessage("{}")
 		}
 		sc := &hoop.Sidecar{ID: fmt.Sprintf("sc-%d", g.nextID), Name: in.Name, Configuration: storedDocument(cfg)}
+		if !g.ignoreRequired {
+			sc.RequiredRules = in.RequiredRules
+		}
 		g.byID[sc.ID] = sc
 		return httpTestOk(http.StatusCreated, hoop.SidecarCreated{Sidecar: view(sc), Token: "hsc_" + sc.ID}), nil
 
@@ -375,7 +382,8 @@ func (g *fakeSidecarGateway) handle(req *http.Request) (*http.Response, error) {
 		return httpTestOk(http.StatusOK, view(sc)), nil
 	case http.MethodPut:
 		var in struct {
-			Configuration json.RawMessage `json:"configuration"`
+			Configuration json.RawMessage            `json:"configuration"`
+			RequiredRules *[]hoop.SidecarRuleBinding `json:"required_rules"`
 		}
 		if err := json.Unmarshal(body, &in); err != nil {
 			return httpTestErr(http.StatusBadRequest, "bad body: %v", err), nil
@@ -387,13 +395,25 @@ func (g *fakeSidecarGateway) handle(req *http.Request) (*http.Response, error) {
 			g.beforePut(sc)
 		}
 		sc.Configuration = storedDocument(in.Configuration)
-		// A listener the new document no longer has takes its channels with
-		// it (models.PruneSidecarSlackChannels in writeSidecarConfiguration).
+		// An absent required_rules keeps the stored list, a present one
+		// replaces it (apisidecar.Put).
+		if in.RequiredRules != nil && !g.ignoreRequired {
+			sc.RequiredRules = *in.RequiredRules
+		}
+		// A listener the new document no longer has takes its channels and
+		// required rules with it (writeSidecarConfiguration).
 		for name := range g.channels[sc.ID] {
 			if _, ok := listenerNames(sc.Configuration)[name]; !ok {
 				delete(g.channels[sc.ID], name)
 			}
 		}
+		kept := sc.RequiredRules[:0:0]
+		for _, r := range sc.RequiredRules {
+			if listenerNames(sc.Configuration)[r.ListenerName] {
+				kept = append(kept, r)
+			}
+		}
+		sc.RequiredRules = kept
 		return httpTestOk(http.StatusOK, view(sc)), nil
 	case http.MethodPatch:
 		var in struct {

@@ -28,6 +28,10 @@ type Sidecar struct {
 	BoundRules            []SidecarRuleBinding `json:"bound_rules,omitempty"`
 	BoundRulesUnavailable bool                 `json:"bound_rules_unavailable,omitempty"`
 
+	// RequiredRules are the rules each listener must have bound before the
+	// control plane serves it. A gateway older than the field answers none.
+	RequiredRules []SidecarRuleBinding `json:"required_rules,omitempty"`
+
 	// DetachedRules is set only on the PATCH answer that flipped
 	// load_from_disk. See the type.
 	DetachedRules *SidecarDetachedRules `json:"detached_rules,omitempty"`
@@ -84,12 +88,17 @@ type SidecarCreated struct {
 }
 
 type sidecarCreateRequest struct {
-	Name          string          `json:"name"`
-	Configuration json.RawMessage `json:"configuration,omitempty"`
+	Name          string               `json:"name"`
+	Configuration json.RawMessage      `json:"configuration,omitempty"`
+	RequiredRules []SidecarRuleBinding `json:"required_rules,omitempty"`
 }
 
+// sidecarConfigurationRequest is the body of PUT and PATCH. A nil
+// RequiredRules leaves the key out, which keeps the stored list; an empty
+// one clears it.
 type sidecarConfigurationRequest struct {
-	Configuration json.RawMessage `json:"configuration"`
+	Configuration json.RawMessage       `json:"configuration"`
+	RequiredRules *[]SidecarRuleBinding `json:"required_rules,omitempty"`
 }
 
 // SidecarSlackChannels is the wire form of GET and PUT
@@ -124,8 +133,10 @@ func sidecarPath(nameOrID string) string {
 
 // CreateSidecar registers a sidecar. A nil configuration stores an empty
 // document, and the sidecar then refuses to start until one is set.
-func (c *Client) CreateSidecar(name string, configuration json.RawMessage) (*SidecarCreated, error) {
-	body, err := json.Marshal(sidecarCreateRequest{Name: name, Configuration: configuration})
+// requiredRules hold each listener they name out of the served document
+// until the rules are bound to it.
+func (c *Client) CreateSidecar(name string, configuration json.RawMessage, requiredRules []SidecarRuleBinding) (*SidecarCreated, error) {
+	body, err := json.Marshal(sidecarCreateRequest{Name: name, Configuration: configuration, RequiredRules: requiredRules})
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal sidecar, reason=%v", err)
 	}
@@ -161,23 +172,23 @@ func (c *Client) GetSidecar(nameOrID string) (*Sidecar, error) {
 
 // UpdateSidecarConfiguration replaces the stored document. The gateway refuses
 // a replace that flips load_from_disk; PatchSidecarConfiguration is the call
-// for that.
-func (c *Client) UpdateSidecarConfiguration(nameOrID string, configuration json.RawMessage) (*Sidecar, error) {
-	return c.writeSidecarConfiguration("PUT", nameOrID, configuration)
+// for that. A nil requiredRules keeps the stored list; an empty one clears it.
+func (c *Client) UpdateSidecarConfiguration(nameOrID string, configuration json.RawMessage, requiredRules *[]SidecarRuleBinding) (*Sidecar, error) {
+	return c.writeSidecarConfiguration("PUT", nameOrID, configuration, requiredRules)
 }
 
 // PatchSidecarConfiguration merges patch into the stored document. Only the
 // keys present change. It is the one write that may change load_from_disk, and
 // a patch setting it to false must carry nothing else.
 func (c *Client) PatchSidecarConfiguration(nameOrID string, patch json.RawMessage) (*Sidecar, error) {
-	return c.writeSidecarConfiguration("PATCH", nameOrID, patch)
+	return c.writeSidecarConfiguration("PATCH", nameOrID, patch, nil)
 }
 
-func (c *Client) writeSidecarConfiguration(method, nameOrID string, configuration json.RawMessage) (*Sidecar, error) {
+func (c *Client) writeSidecarConfiguration(method, nameOrID string, configuration json.RawMessage, requiredRules *[]SidecarRuleBinding) (*Sidecar, error) {
 	if len(configuration) == 0 {
 		configuration = json.RawMessage("{}")
 	}
-	body, err := json.Marshal(sidecarConfigurationRequest{Configuration: configuration})
+	body, err := json.Marshal(sidecarConfigurationRequest{Configuration: configuration, RequiredRules: requiredRules})
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal sidecar configuration, reason=%v", err)
 	}
