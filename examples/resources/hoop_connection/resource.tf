@@ -40,6 +40,12 @@ resource "hoop_connection" "bash" {
   # guardrail_rules = []
   # jira_issue_template_id = ""
 
+  # attribute names linked to this connection; leave out to keep links made elsewhere
+  attributes = ["production", "pci"]
+
+  # the resource this connection belongs to, created by the gateway if missing
+  resource_name = "bash-tools"
+
   tags = {
     environment = "development"
     type        = "custom"

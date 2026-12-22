@@ -162,13 +162,15 @@ func (r *connectionResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				Validators:  NonEmptyStringValidator,
 			},
 			"attributes": schema.SetAttribute{
-				Description: "Attribute names this connection is associated with. Leave the attribute out to keep " +
-					"attribute links made outside this resource, such as on the attribute itself or through " +
-					"`hoop_guardrail` or `hoop_access_request_rule`; removing a declared value unlinks them. " +
-					"Manage each link from one side only.",
+				Description: "Attribute names linked to this connection. Leave the attribute out to keep the links " +
+					"made elsewhere: in the web app, on the attribute's connection list, through the resources API, " +
+					"or by a protection profile. Once declared, the set is authoritative: an attribute not listed is " +
+					"unlinked, and `[]` or removing the value unlinks all of them. Hoop-managed attributes, such as " +
+					"the one a protection profile adds, are the exception: they stay linked and out of the state " +
+					"unless you declare them.",
 				Optional:    true,
 				ElementType: types.StringType,
-				Validators:  NonEmptySetValidator,
+				Validators:  NonEmptySetElementsValidator,
 			},
 			"resource_name": schema.StringAttribute{
 				Description: "The resource this connection belongs to. The gateway creates the resource if it does not " +
@@ -179,7 +181,7 @@ func (r *connectionResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 				},
-				Validators: NonEmptyStringValidator,
+				Validators: ResourceNameValidator,
 			},
 		},
 	}
@@ -308,6 +310,14 @@ func (r *connectionResource) Update(ctx context.Context, req resource.UpdateRequ
 	}
 	if plan.Attributes.IsNull() && prior.Attributes.IsNull() {
 		reqConn.Attributes = orEmpty(stored.Attributes)
+	} else {
+		priorAttributes, diags := toApiStringSet(ctx, prior.Attributes)
+		resp.Diagnostics.Append(diags...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		managed := excluding(excluding(stored.ManagedAttributes, priorAttributes), reqConn.Attributes)
+		reqConn.Attributes = append(reqConn.Attributes, managed...)
 	}
 	if plan.GuardRailRules.IsNull() && prior.GuardRailRules.IsNull() {
 		reqConn.GuardRailRules = stored.GuardRailRules
@@ -322,6 +332,9 @@ func (r *connectionResource) Update(ctx context.Context, req resource.UpdateRequ
 		return
 	}
 
+	if len(newConn.ManagedAttributes) == 0 {
+		newConn.ManagedAttributes = stored.ManagedAttributes
+	}
 	newState, diags := toConnectionResourceModel(ctx, plan, newConn)
 	if diags.HasError() {
 		resp.Diagnostics.AddError(
@@ -467,7 +480,12 @@ func toConnectionResourceModel(ctx context.Context, state connectionResourceMode
 		state.JiraIssueTemplateID = types.StringNull()
 	}
 
-	state.Attributes, diags = fromApiOwnedStringSet(ctx, state.Attributes, obj.Attributes)
+	declared, diags := toApiStringSet(ctx, state.Attributes)
+	if diags.HasError() {
+		return nil, diags
+	}
+	attributes := excluding(obj.Attributes, excluding(obj.ManagedAttributes, declared))
+	state.Attributes, diags = fromApiOwnedStringSet(ctx, state.Attributes, attributes)
 	if diags.HasError() {
 		return nil, diags
 	}
@@ -536,6 +554,20 @@ func toConnectionHoopAPI(ctx context.Context, obj connectionResourceModel) (conn
 	}
 
 	return conn, nil
+}
+
+func excluding(values, drop []string) []string {
+	skip := make(map[string]bool, len(drop))
+	for _, v := range drop {
+		skip[v] = true
+	}
+	out := []string{}
+	for _, v := range values {
+		if !skip[v] {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 func convertListToStringSlice(ctx context.Context, list types.List) ([]string, diag.Diagnostics) {
