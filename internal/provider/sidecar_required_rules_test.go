@@ -183,3 +183,47 @@ resource "hoop_sidecar" "payments" {
 		},
 	})
 }
+
+// An older gateway stores the PUT before the provider can see it dropped
+// required_rules. The apply puts the previous configuration back, so the new
+// listener is not served without its rules.
+func TestSidecarRequiredRulesUpdateOnAnOlderGateway(t *testing.T) {
+	gw := newFakeSidecarGateway(t)
+	gw.ignoreRequired = true
+	oneListener := testProviderBlock + `
+resource "hoop_sidecar" "payments" {
+  name          = "payments"
+  configuration = jsonencode({
+    listeners = [
+      { name = "appdb", protocol = "postgres", listen = "0.0.0.0:15432", upstream = "db:5432" },
+    ]
+  })
+}`
+	resource.ParallelTest(t, resource.TestCase{
+		IsUnitTest:               true,
+		ProtoV6ProviderFactories: sidecarProviders(gw),
+		Steps: []resource.TestStep{
+			{Config: oneListener},
+			{
+				Config: testProviderBlock + `
+resource "hoop_sidecar" "payments" {
+  name          = "payments"
+  configuration = ` + sidecarTwoListeners + `
+  required_rules = [{ kind = "guardrail", name = "no-destructive", listener_name = "reports" }]
+}`,
+				ExpectError: regexp.MustCompile(`(?s)Required Rules Not Supported.*previous configuration was put\s+back`),
+			},
+			{
+				PreConfig: func() {
+					gw.mu.Lock()
+					defer gw.mu.Unlock()
+					if names := listenerNames(gw.byID["sc-1"].Configuration); names["reports"] {
+						t.Errorf("the older gateway still stores the listener sent without its rules: %v", names)
+					}
+				},
+				Config:   oneListener,
+				PlanOnly: true,
+			},
+		},
+	})
+}

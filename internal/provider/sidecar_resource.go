@@ -876,7 +876,7 @@ func (r *sidecarResource) Update(ctx context.Context, req resource.UpdateRequest
 	}
 	if requiredRulesIgnored(required, sc) {
 		resp.Diagnostics.AddAttributeError(path.Root("required_rules"), "Required Rules Not Supported",
-			requiredRulesIgnoredDetail)
+			requiredRulesIgnoredDetail+" "+r.restoreConfiguration(id, state, plan))
 		return
 	}
 
@@ -915,6 +915,24 @@ func (r *sidecarResource) Update(ctx context.Context, req resource.UpdateRequest
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+// restoreConfiguration puts the previous configuration back after a gateway
+// that ignores required_rules stored the new one, and says what it did.
+func (r *sidecarResource) restoreConfiguration(id string, state, plan sidecarResourceModel) string {
+	const stored = "It stored the new configuration first, so its listeners can be served without their required rules."
+	// PUT refuses a document that flips load_from_disk.
+	if plan.LoadFromDisk.ValueBool() != state.LoadFromDisk.ValueBool() {
+		return stored + " This apply also changed load_from_disk, so the previous configuration was not put back."
+	}
+	prev, err := documentForWrite(state.Configuration, state.LoadFromDisk.ValueBool())
+	if err == nil {
+		_, err = r.client.UpdateSidecarConfiguration(id, prev, nil)
+	}
+	if err != nil {
+		return stored + fmt.Sprintf(" Putting the previous configuration back failed: %v.", err)
+	}
+	return "The previous configuration was put back."
 }
 
 func (r *sidecarResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
