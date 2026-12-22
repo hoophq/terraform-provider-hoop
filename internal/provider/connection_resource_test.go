@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -475,41 +474,6 @@ func TestConnectionResourceAcceptsEmptyAttributes(t *testing.T) {
 					checkStoredAttributes(store),
 				),
 			},
-		},
-	})
-}
-
-// TestConnectionResourceRejectsInvalidResourceName: resource_name follows the
-// gateway's resource name rule at plan.
-func TestConnectionResourceRejectsInvalidResourceName(t *testing.T) {
-	config := func(name string) string {
-		return `
-provider "hoop" {
-  api_key = "orgid|hash"
-  api_url = "http://localhost:8009/api"
-}
-
-resource "hoop_connection" "bash" {
-  name          = "bash"
-  type          = "custom"
-  agent_id      = "75122bce-f957-49eb-a812-2ab60977cd9f"
-  resource_name = "` + name + `"
-
-  access_mode_runbooks = "enabled"
-  access_mode_exec    = "enabled"
-  access_mode_connect = "enabled"
-  access_schema       = "enabled"
-}
-`
-	}
-	resource.Test(t, resource.TestCase{
-		IsUnitTest: true,
-		ProtoV6ProviderFactories: map[string]func() (tfprotov6.ProviderServer, error){
-			"hoop": providerserver.NewProtocol6WithError(New("test", createFakeConnectionTestServer())()),
-		},
-		Steps: []resource.TestStep{
-			{Config: config("ab"), ExpectError: regexp.MustCompile(`must contain between 3 and 254`)},
-			{Config: config("a--b"), ExpectError: regexp.MustCompile(`must contain between 3 and 254`)},
 		},
 	})
 }

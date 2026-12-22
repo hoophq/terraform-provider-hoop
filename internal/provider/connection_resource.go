@@ -181,7 +181,7 @@ func (r *connectionResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 				},
-				Validators: ResourceNameValidator,
+				Validators: NonEmptyStringValidator,
 			},
 		},
 	}
