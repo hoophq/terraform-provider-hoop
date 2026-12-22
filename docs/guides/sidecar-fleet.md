@@ -184,7 +184,8 @@ resource "hoop_sidecar" "payments" {
 
 - Write the rule names as literals or locals. A reference such as `hoop_guardrail.no_destructive.name` makes a cycle, because the rule refers to `hoop_sidecar.payments.id`.
 - The rules need not exist when the sidecar is written. Their `sidecar_targets` bind them, and the listener is served on the first heartbeat after the last one.
-- While a listener waits, the sidecar does not open its port. When every listener of a sidecar waits, the control plane answers 503: a running sidecar keeps its document, and a starting one retries.
+- While a listener waits, the sidecar does not open its port. When every listener of a sidecar waits, the control plane answers 503: a running sidecar keeps its document, and a starting one retries. The sidecar still shows as seen.
+- The hold is only for a listener the sidecar was not served yet. A served listener stays served when a rule is unbound from it, for example while Terraform replaces the rule (destroy, then create): the sidecar keeps the listener open, without that rule, until the new rule is bound. A listener removed and added again waits again.
 - A listener that is not in `required_rules` is served at once, as before. `kind` is `guardrail`, `datamasking` or `analyzer`.
 
 ## Hold statements for approval
