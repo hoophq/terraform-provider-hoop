@@ -55,6 +55,12 @@ resource "hoop_connection" "bash" {
   # guardrail_rules = []
   # jira_issue_template_id = ""
 
+  # attribute names linked to this connection; leave out to keep links made elsewhere
+  attributes = ["production", "pci"]
+
+  # the resource this connection belongs to, created by the gateway if missing
+  resource_name = "bash-tools"
+
   tags = {
     environment = "development"
     type        = "custom"
@@ -78,7 +84,7 @@ resource "hoop_connection" "bash" {
 
 ### Optional
 
-- `attributes` (Set of String) Attribute names this connection is associated with. Leave the attribute out to keep attribute links made outside this resource, such as on the attribute itself or through `hoop_guardrail` or `hoop_access_request_rule`; removing a declared value unlinks them. Manage each link from one side only.
+- `attributes` (Set of String) Attribute names linked to this connection. Leave the attribute out to keep the links made elsewhere: in the web app, on the attribute's connection list, through the resources API, or by a protection profile. Once declared, the set is authoritative: an attribute not listed is unlinked, and `[]` or removing the value unlinks all of them. Hoop-managed attributes, such as the one a protection profile adds, are the exception: they stay linked and out of the state unless you declare them.
 - `command` (List of String) The command entrypoint that will be executed for one off executions. Each command argument should be a separate entry in the list.
 - `guardrail_rules` (List of String) A list of guardrail rule ids to be applied to the connection. Leave the attribute out to keep guardrails linked outside this resource, such as through `hoop_guardrail`'s `connection_ids`; removing a declared value unlinks them. Manage each link from one side only.
 - `jira_issue_template_id` (String) The ID of the Jira issue template to be used for the connection.

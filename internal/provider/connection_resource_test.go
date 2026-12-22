@@ -8,8 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
+	"slices"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/go-uuid"
@@ -20,13 +21,17 @@ import (
 	"github.com/hoophq/terraform-provider-hoop/internal/hoop"
 )
 
+const profileAttribute = "hoop_protection_profile-soc2_type2"
+
 func createFakeConnectionTestServer() clientFunc {
 	client, _ := createFakeConnectionTestServerWithStore()
 	return client
 }
 
 // createFakeConnectionTestServerWithStore also returns the store, so a test
-// can change a connection the way another resource would.
+// can change a connection the way another resource would. Like the gateway, it
+// defaults resource_name to the connection name, replaces every attribute link
+// on PUT, and marks protection profile attributes as managed on GET.
 func createFakeConnectionTestServerWithStore() (clientFunc, map[string]*hoop.Connection) {
 	store := map[string]*hoop.Connection{}
 	return clientFunc(func(req *http.Request) (*http.Response, error) {
@@ -40,6 +45,9 @@ func createFakeConnectionTestServerWithStore() (clientFunc, map[string]*hoop.Con
 				return httpTestErr(http.StatusConflict, `connection with name %q already exists`, reqConn.Name), nil
 			}
 			reqConn.ID, _ = uuid.GenerateUUID()
+			if reqConn.ResourceName == "" {
+				reqConn.ResourceName = reqConn.Name
+			}
 			sort.Strings(reqConn.Attributes)
 			store[reqConn.Name] = &reqConn
 			return httpTestOk(http.StatusCreated, reqConn), nil
@@ -51,7 +59,14 @@ func createFakeConnectionTestServerWithStore() (clientFunc, map[string]*hoop.Con
 			return httpTestErr(http.StatusNoContent, ""), nil
 		case http.MethodGet:
 			if conn, ok := store["bash"]; ok {
-				return httpTestOk(http.StatusOK, conn), nil
+				out := *conn
+				out.ManagedAttributes = nil
+				for _, name := range conn.Attributes {
+					if strings.HasPrefix(name, "hoop_protection_profile-") {
+						out.ManagedAttributes = append(out.ManagedAttributes, name)
+					}
+				}
+				return httpTestOk(http.StatusOK, out), nil
 			}
 
 			return httpTestErr(http.StatusNotFound, `connection with name bash not found`), nil
@@ -65,6 +80,9 @@ func createFakeConnectionTestServerWithStore() (clientFunc, map[string]*hoop.Con
 				return httpTestErr(http.StatusNotFound, `connection with name %q not found`, reqConn.Name), nil
 			}
 			reqConn.ID = existentConn.ID // keep the same ID
+			if reqConn.ResourceName == "" {
+				reqConn.ResourceName = reqConn.Name
+			}
 			sort.Strings(reqConn.Attributes)
 			store[reqConn.Name] = &reqConn
 			return httpTestOk(http.StatusOK, reqConn), nil
@@ -375,17 +393,17 @@ func TestConnectionResourceComputesOmittedResourceName(t *testing.T) {
 		if err := json.Unmarshal(raw, &body); err != nil {
 			return nil, err
 		}
-		_, sent := body["resource_name"]
-		if req.Method == http.MethodPost && sent {
-			// Fails the create when the provider sends the key for an omitted
-			// attribute, even as "".
-			return httpTestErr(http.StatusBadRequest, `resource_name sent on create although the configuration omits it`), nil
-		}
-		if v, _ := body["resource_name"].(string); v == "" {
+		sent, hasKey := body["resource_name"]
+		if req.Method == http.MethodPost {
+			if hasKey {
+				return httpTestErr(http.StatusBadRequest, `resource_name sent on create although the configuration omits it`), nil
+			}
 			body["resource_name"] = "gateway-resource"
 			if raw, err = json.Marshal(body); err != nil {
 				return nil, err
 			}
+		} else if want := store["bash"].ResourceName; sent != want {
+			return httpTestErr(http.StatusBadRequest, `resource_name on update: got %v, want the stored %q`, sent, want), nil
 		}
 		req.Body = io.NopCloser(bytes.NewReader(raw))
 		req.ContentLength = int64(len(raw))
@@ -439,17 +457,29 @@ resource "hoop_connection" "bash" {
 	})
 }
 
-// TestConnectionResourceRejectsEmptyAttributes: an empty attributes set is
-// refused at plan, the same as the other link lists.
-func TestConnectionResourceRejectsEmptyAttributes(t *testing.T) {
+// TestConnectionResourceAcceptsEmptyAttributes: `attributes = []` declares
+// that Terraform owns the links and there are none.
+func TestConnectionResourceAcceptsEmptyAttributes(t *testing.T) {
+	client, store := createFakeConnectionTestServerWithStore()
 	resource.Test(t, resource.TestCase{
 		IsUnitTest: true,
 		ProtoV6ProviderFactories: map[string]func() (tfprotov6.ProviderServer, error){
-			"hoop": providerserver.NewProtocol6WithError(New("test", createFakeConnectionTestServer())()),
+			"hoop": providerserver.NewProtocol6WithError(New("test", client)()),
 		},
 		Steps: []resource.TestStep{
 			{
-				Config: `
+				Config: connectionAttributesConfig("/bin/bash", "[]"),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("hoop_connection.bash", "attributes.#", "0"),
+					checkStoredAttributes(store),
+				),
+			},
+		},
+	})
+}
+
+func connectionAttributesConfig(command, attributes string) string {
+	return `
 provider "hoop" {
   api_key = "orgid|hash"
   api_url = "http://localhost:8009/api"
@@ -459,15 +489,133 @@ resource "hoop_connection" "bash" {
   name       = "bash"
   type       = "custom"
   agent_id   = "75122bce-f957-49eb-a812-2ab60977cd9f"
-  attributes = []
+  command    = ["` + command + `"]
+  attributes = ` + attributes + `
 
   access_mode_runbooks = "enabled"
   access_mode_exec    = "enabled"
   access_mode_connect = "enabled"
   access_schema       = "enabled"
 }
-`,
-				ExpectError: regexp.MustCompile(`at least 1`),
+`
+}
+
+func checkStoredAttributes(store map[string]*hoop.Connection, want ...string) resource.TestCheckFunc {
+	return func(*terraform.State) error {
+		got := slices.Clone(store["bash"].Attributes)
+		sort.Strings(got)
+		sort.Strings(want)
+		if !slices.Equal(got, want) {
+			return fmt.Errorf("stored attributes: got %v, want %v", got, want)
+		}
+		return nil
+	}
+}
+
+// TestConnectionResourceKeepsProfileAttributeOnImport: declaring attributes on
+// an imported connection keeps the protection profile link it does not list.
+func TestConnectionResourceKeepsProfileAttributeOnImport(t *testing.T) {
+	client, store := createFakeConnectionTestServerWithStore()
+	store["bash"] = &hoop.Connection{
+		ID:                 "c0ffee00-0000-4000-8000-000000000001",
+		Name:               "bash",
+		Type:               "custom",
+		AgentId:            "75122bce-f957-49eb-a812-2ab60977cd9f",
+		Command:            []string{"/bin/bash"},
+		AccessModeRunbooks: "enabled",
+		AccessModeExec:     "enabled",
+		AccessModeConnect:  "enabled",
+		AccessSchema:       "enabled",
+		ResourceName:       "pg-prod",
+		Attributes:         []string{profileAttribute, "pci"},
+	}
+	config := connectionAttributesConfig("/bin/bash", `["pci"]`)
+	resource.Test(t, resource.TestCase{
+		IsUnitTest: true,
+		ProtoV6ProviderFactories: map[string]func() (tfprotov6.ProviderServer, error){
+			"hoop": providerserver.NewProtocol6WithError(New("test", client)()),
+		},
+		Steps: []resource.TestStep{
+			{
+				Config:             config,
+				ResourceName:       "hoop_connection.bash",
+				ImportState:        true,
+				ImportStateId:      "bash",
+				ImportStatePersist: true,
+			},
+			{
+				Config: config,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("hoop_connection.bash", "attributes.#", "1"),
+					resource.TestCheckTypeSetElemAttr("hoop_connection.bash", "attributes.*", "pci"),
+					resource.TestCheckResourceAttr("hoop_connection.bash", "resource_name", "pg-prod"),
+					checkStoredAttributes(store, profileAttribute, "pci"),
+				),
+			},
+		},
+	})
+}
+
+// TestConnectionResourceKeepsProfileAppliedElsewhere: a protection profile
+// applied outside Terraform plans no change and survives later writes of a
+// declared attributes set, `[]` included.
+func TestConnectionResourceKeepsProfileAppliedElsewhere(t *testing.T) {
+	client, store := createFakeConnectionTestServerWithStore()
+	resource.Test(t, resource.TestCase{
+		IsUnitTest: true,
+		ProtoV6ProviderFactories: map[string]func() (tfprotov6.ProviderServer, error){
+			"hoop": providerserver.NewProtocol6WithError(New("test", client)()),
+		},
+		Steps: []resource.TestStep{
+			{Config: connectionAttributesConfig("bash", `["pci"]`)},
+			{
+				PreConfig: func() {
+					store["bash"].Attributes = append(store["bash"].Attributes, profileAttribute)
+				},
+				Config:   connectionAttributesConfig("bash", `["pci"]`),
+				PlanOnly: true,
+			},
+			{
+				Config: connectionAttributesConfig("sh", `["pci", "prod"]`),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("hoop_connection.bash", "attributes.#", "2"),
+					checkStoredAttributes(store, profileAttribute, "pci", "prod"),
+				),
+			},
+			{
+				Config: connectionAttributesConfig("sh", `[]`),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("hoop_connection.bash", "attributes.#", "0"),
+					checkStoredAttributes(store, profileAttribute),
+				),
+			},
+		},
+	})
+}
+
+// TestConnectionResourceOwnsDeclaredProfileAttribute: a profile attribute
+// written in the configuration is Terraform's, so removing it unlinks it.
+func TestConnectionResourceOwnsDeclaredProfileAttribute(t *testing.T) {
+	client, store := createFakeConnectionTestServerWithStore()
+	resource.Test(t, resource.TestCase{
+		IsUnitTest: true,
+		ProtoV6ProviderFactories: map[string]func() (tfprotov6.ProviderServer, error){
+			"hoop": providerserver.NewProtocol6WithError(New("test", client)()),
+		},
+		Steps: []resource.TestStep{
+			{
+				Config: connectionAttributesConfig("bash", `["pci", "`+profileAttribute+`"]`),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("hoop_connection.bash", "attributes.#", "2"),
+					checkStoredAttributes(store, profileAttribute, "pci"),
+				),
+			},
+			{
+				Config: connectionAttributesConfig("bash", `["pci"]`),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("hoop_connection.bash", "attributes.#", "1"),
+					checkStoredAttributes(store, "pci"),
+				),
 			},
 		},
 	})

@@ -21,8 +21,7 @@ var NonEmptyListValidator = []validator.List{
 	),
 }
 
-var NonEmptySetValidator = []validator.Set{
-	setvalidator.SizeAtLeast(1),
+var NonEmptySetElementsValidator = []validator.Set{
 	setvalidator.ValueStringsAre(
 		stringvalidator.LengthAtLeast(1),
 	),

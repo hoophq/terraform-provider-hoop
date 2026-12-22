@@ -35,6 +35,8 @@ type Connection struct {
 	// ResourceName is omitted when empty so the gateway assigns the resource
 	// itself, which the resource reads back into state.
 	ResourceName string `json:"resource_name,omitempty"`
+	// ManagedAttributes is read only and missing from the PUT response.
+	ManagedAttributes []string `json:"managed_attributes,omitempty"`
 }
 
 func (c *Client) GetConnection(name string) (*Connection, error) {
