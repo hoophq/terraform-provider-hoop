@@ -305,11 +305,11 @@ func clientEndpoints() []endpointCall {
 		{"DeleteRunbookRuleByID", func(c *Client) { _ = c.DeleteRunbookRuleByID(testRuleID) },
 			[]string{"DELETE /api/runbooks/rules/" + testRuleID}},
 
-		{"CreateSidecar", func(c *Client) { _, _ = c.CreateSidecar(testSidecarName, nil) },
+		{"CreateSidecar", func(c *Client) { _, _ = c.CreateSidecar(testSidecarName, nil, nil) },
 			[]string{"POST /api/sidecars"}},
 		{"GetSidecar", func(c *Client) { _, _ = c.GetSidecar(testSidecarName) },
 			[]string{"GET /api/sidecars/" + testSidecarName}},
-		{"UpdateSidecarConfiguration", func(c *Client) { _, _ = c.UpdateSidecarConfiguration(testSidecarName, nil) },
+		{"UpdateSidecarConfiguration", func(c *Client) { _, _ = c.UpdateSidecarConfiguration(testSidecarName, nil, nil) },
 			[]string{"PUT /api/sidecars/" + testSidecarName}},
 		{"PatchSidecarConfiguration", func(c *Client) { _, _ = c.PatchSidecarConfiguration(testSidecarName, nil) },
 			[]string{"PATCH /api/sidecars/" + testSidecarName}},

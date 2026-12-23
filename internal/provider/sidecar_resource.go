@@ -11,6 +11,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/mapvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -44,6 +45,7 @@ type sidecarResourceModel struct {
 	Owners        types.List         `tfsdk:"owners"`
 	Token         types.String       `tfsdk:"token"`
 	BoundRules    types.List         `tfsdk:"bound_rules"`
+	RequiredRules types.Set          `tfsdk:"required_rules"`
 
 	Version         types.String `tfsdk:"version"`
 	LastSeenAt      types.String `tfsdk:"last_seen_at"`
@@ -53,7 +55,7 @@ type sidecarResourceModel struct {
 	IdentitySubject types.String `tfsdk:"identity_subject"`
 }
 
-// sidecarRuleBindingModel is one bound_rules entry.
+// sidecarRuleBindingModel is one bound_rules or required_rules entry.
 type sidecarRuleBindingModel struct {
 	Kind         types.String `tfsdk:"kind"`
 	Name         types.String `tfsdk:"name"`
@@ -85,6 +87,51 @@ func boundRulesValue(ctx context.Context, sc *hoop.Sidecar) (types.List, diag.Di
 	}
 	return types.ListValueFrom(ctx, sidecarRuleBindingObjectType, items)
 }
+
+// requiredRulesValue is the required rules the gateway answered, for an
+// attribute the operator declared.
+func requiredRulesValue(ctx context.Context, sc *hoop.Sidecar) (types.Set, diag.Diagnostics) {
+	items := make([]sidecarRuleBindingModel, 0, len(sc.RequiredRules))
+	for _, b := range sc.RequiredRules {
+		items = append(items, sidecarRuleBindingModel{
+			Kind:         types.StringValue(b.Kind),
+			Name:         types.StringValue(b.Name),
+			ListenerName: types.StringValue(b.ListenerName),
+		})
+	}
+	return types.SetValueFrom(ctx, sidecarRuleBindingObjectType, items)
+}
+
+// requiredRulesForWrite decides what a write sends as required_rules. Not
+// declared in plan or prior state leaves the key out, which keeps rules set
+// outside Terraform; removing a declared value sends an empty list to clear it.
+func requiredRulesForWrite(ctx context.Context, plan, prior types.Set) (*[]hoop.SidecarRuleBinding, diag.Diagnostics) {
+	if plan.IsNull() || plan.IsUnknown() {
+		if prior.IsNull() {
+			return nil, nil
+		}
+		return &[]hoop.SidecarRuleBinding{}, nil
+	}
+	var items []sidecarRuleBindingModel
+	diags := plan.ElementsAs(ctx, &items, false)
+	out := make([]hoop.SidecarRuleBinding, 0, len(items))
+	for _, it := range items {
+		out = append(out, hoop.SidecarRuleBinding{
+			Kind: it.Kind.ValueString(), Name: it.Name.ValueString(), ListenerName: it.ListenerName.ValueString(),
+		})
+	}
+	return &out, diags
+}
+
+// requiredRulesIgnored reports a gateway that dropped the required rules a
+// write sent: one older than the field accepts the write and serves every
+// listener at once, which is the gap the attribute exists to close.
+func requiredRulesIgnored(sent *[]hoop.SidecarRuleBinding, sc *hoop.Sidecar) bool {
+	return sent != nil && len(*sent) > 0 && len(sc.RequiredRules) == 0
+}
+
+const requiredRulesIgnoredDetail = "The gateway answered without the required_rules it was sent, so it is older " +
+	"than the field and serves every listener at once. Upgrade the gateway, or remove required_rules."
 
 type sidecarResource struct {
 	client *hoop.Client
@@ -214,6 +261,38 @@ func (r *sidecarResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				Description: "The subject of the service account identity bound to this sidecar, if one reached it.",
 				Computed:    true,
 			},
+			"required_rules": schema.SetNestedAttribute{
+				Description: "Rules a listener must have bound before the control plane serves it. A listener " +
+					"named here is left out of the document the sidecar receives until every rule named for it is " +
+					"bound to it through `sidecar_targets`, so a listener added in the same apply as its rules never " +
+					"serves traffic without them, and a rule write that fails keeps it out. The rules need not exist " +
+					"yet. Write each name as a literal or a local: a reference to the rule resource makes a cycle, " +
+					"since the rule references this sidecar's id. When every listener waits, the sidecar keeps the " +
+					"document it runs, or retries at boot. Leave the attribute out to keep rules set outside " +
+					"Terraform; removing a declared value clears them.",
+				Optional: true,
+				NestedObject: schema.NestedAttributeObject{
+					Attributes: map[string]schema.Attribute{
+						"kind": schema.StringAttribute{
+							Description: "`guardrail`, `datamasking` or `analyzer`.",
+							Required:    true,
+							Validators: []validator.String{
+								stringvalidator.OneOf("guardrail", "datamasking", "analyzer"),
+							},
+						},
+						"name": schema.StringAttribute{
+							Description: "The rule name.",
+							Required:    true,
+							Validators:  NonEmptyStringValidator,
+						},
+						"listener_name": schema.StringAttribute{
+							Description: "The listener that waits for the rule. It must be a listener of `configuration`.",
+							Required:    true,
+							Validators:  NonEmptyStringValidator,
+						},
+					},
+				},
+			},
 			"bound_rules": schema.ListNestedAttribute{
 				Description: "The rules the control plane folds into this sidecar's configuration, read from the " +
 					"gateway. The rule resources own them through `sidecar_targets`; this is a view. The plan " +
@@ -242,7 +321,8 @@ func (r *sidecarResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 
 // ValidateConfig refuses at plan what the gateway refuses at write: a
 // load_from_disk key inside the document (the attribute routes it through
-// PATCH), and a slack_channels key that names no listener of the document.
+// PATCH), a slack_channels key or a required rule that names no listener of
+// the document, and required rules on a sidecar that runs its own file.
 func (r *sidecarResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
 	var data sidecarResourceModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
@@ -274,6 +354,28 @@ func (r *sidecarResource) ValidateConfig(ctx context.Context, req resource.Valid
 				}
 			}
 		}
+		if validConfig && !data.RequiredRules.IsNull() && !data.RequiredRules.IsUnknown() {
+			var rules []sidecarRuleBindingModel
+			resp.Diagnostics.Append(data.RequiredRules.ElementsAs(ctx, &rules, false)...)
+			for _, rule := range rules {
+				if rule.ListenerName.IsNull() || rule.ListenerName.IsUnknown() {
+					continue
+				}
+				if _, ok := listeners[rule.ListenerName.ValueString()]; !ok {
+					resp.Diagnostics.AddAttributeError(path.Root("required_rules"),
+						"Required Rule Names No Listener",
+						fmt.Sprintf("required_rules names listener %q for rule %q, and configuration has no listener "+
+							"with that name. The gateway refuses it.", rule.ListenerName.ValueString(), rule.Name.ValueString()))
+				}
+			}
+		}
+	}
+	if data.LoadFromDisk.ValueBool() && !data.RequiredRules.IsNull() && !data.RequiredRules.IsUnknown() &&
+		len(data.RequiredRules.Elements()) > 0 {
+		resp.Diagnostics.AddAttributeError(path.Root("required_rules"),
+			"Required Rules Need the Control Plane",
+			"With load_from_disk the sidecar runs its own file and the control plane serves it no rules. "+
+				"Remove required_rules, or set load_from_disk to false.")
 	}
 	if !data.Owners.IsNull() && !data.Owners.IsUnknown() {
 		var owners []types.String
@@ -526,6 +628,14 @@ func (r *sidecarResource) readSidecarInto(ctx context.Context, model *sidecarRes
 		model.Token = types.StringValue("")
 	}
 
+	if model.RequiredRules.IsNull() {
+		model.RequiredRules = types.SetNull(sidecarRuleBindingObjectType)
+	} else {
+		var d diag.Diagnostics
+		model.RequiredRules, d = requiredRulesValue(ctx, sc)
+		diags.Append(d...)
+	}
+
 	if model.SlackChannels.IsNull() {
 		model.SlackChannels = types.MapNull(slackChannelsElementType)
 	} else {
@@ -623,13 +733,33 @@ func (r *sidecarResource) Create(ctx context.Context, req resource.CreateRequest
 		resp.Diagnostics.AddAttributeError(path.Root("configuration"), "Invalid Sidecar Configuration", err.Error())
 		return
 	}
-	created, err := r.client.CreateSidecar(plan.Name.ValueString(), doc)
+	required, d := requiredRulesForWrite(ctx, plan.RequiredRules, types.SetNull(sidecarRuleBindingObjectType))
+	resp.Diagnostics.Append(d...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	var requiredList []hoop.SidecarRuleBinding
+	if required != nil {
+		requiredList = *required
+	}
+	created, err := r.client.CreateSidecar(plan.Name.ValueString(), doc, requiredList)
 	if err != nil {
 		resp.Diagnostics.AddError("Error Creating Sidecar",
 			fmt.Sprintf("Failed to create sidecar %q: %v", plan.Name.ValueString(), err))
 		return
 	}
 	plan.Token = types.StringValue(created.Token)
+	if requiredRulesIgnored(required, &created.Sidecar) {
+		msg := requiredRulesIgnoredDetail
+		if derr := r.client.DeleteSidecar(created.ID); derr != nil {
+			msg += fmt.Sprintf(" Removing the sidecar %q again failed too: %v. Import it with `terraform import` "+
+				"or delete it in the control plane.", created.Name, derr)
+		} else {
+			msg += fmt.Sprintf(" The sidecar %q was removed again.", created.Name)
+		}
+		resp.Diagnostics.AddAttributeError(path.Root("required_rules"), "Required Rules Not Supported", msg)
+		return
+	}
 
 	channels, write, diags := slackChannelsForWrite(ctx, plan.SlackChannels, types.MapNull(slackChannelsElementType), nil)
 	resp.Diagnostics.Append(diags...)
@@ -733,10 +863,20 @@ func (r *sidecarResource) Update(ctx context.Context, req resource.UpdateRequest
 		resp.Diagnostics.AddAttributeError(path.Root("configuration"), "Invalid Sidecar Configuration", err.Error())
 		return
 	}
-	sc, err := r.client.UpdateSidecarConfiguration(id, doc)
+	required, d := requiredRulesForWrite(ctx, plan.RequiredRules, state.RequiredRules)
+	resp.Diagnostics.Append(d...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	sc, err := r.client.UpdateSidecarConfiguration(id, doc, required)
 	if err != nil {
 		resp.Diagnostics.AddError("Error Updating Sidecar",
 			fmt.Sprintf("Failed to update sidecar %q: %v", plan.Name.ValueString(), err))
+		return
+	}
+	if requiredRulesIgnored(required, sc) {
+		resp.Diagnostics.AddAttributeError(path.Root("required_rules"), "Required Rules Not Supported",
+			requiredRulesIgnoredDetail+" "+r.restoreConfiguration(id, state, plan))
 		return
 	}
 
@@ -775,6 +915,24 @@ func (r *sidecarResource) Update(ctx context.Context, req resource.UpdateRequest
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+// restoreConfiguration puts the previous configuration back after a gateway
+// that ignores required_rules stored the new one, and says what it did.
+func (r *sidecarResource) restoreConfiguration(id string, state, plan sidecarResourceModel) string {
+	const stored = "It stored the new configuration first, so its listeners can be served without their required rules."
+	// PUT refuses a document that flips load_from_disk.
+	if plan.LoadFromDisk.ValueBool() != state.LoadFromDisk.ValueBool() {
+		return stored + " This apply also changed load_from_disk, so the previous configuration was not put back."
+	}
+	prev, err := documentForWrite(state.Configuration, state.LoadFromDisk.ValueBool())
+	if err == nil {
+		_, err = r.client.UpdateSidecarConfiguration(id, prev, nil)
+	}
+	if err != nil {
+		return stored + fmt.Sprintf(" Putting the previous configuration back failed: %v.", err)
+	}
+	return "The previous configuration was put back."
 }
 
 func (r *sidecarResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {

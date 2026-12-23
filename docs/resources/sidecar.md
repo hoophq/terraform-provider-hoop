@@ -63,6 +63,7 @@ output "payments_sidecar_token" {
 - `configuration` (String) The sidecar configuration document as a JSON object, in the schema of the sidecar config file: `listeners`, `admin`, `audit` and so on. `jsonencode(yamldecode(file("sidecar.yaml")))` converts an existing file. The gateway drops zero values from the stored document; the plan compares past them, so `""`, `0`, `false` and empty blocks are harmless. The exception is the first plan after an import, which shows them as added; that apply changes nothing on the gateway. Omit the attribute to store an empty document; the sidecar then refuses to start until one is set. Do not put `load_from_disk` here; use the attribute.
 - `load_from_disk` (Boolean) When true the sidecar runs its own config file and the control plane serves only the license. A switch in either direction detaches every rule bound to the sidecar: rules imported from its file that nothing else uses are deleted, the rest unbound. The plan warns, the apply lists them. Switching it off also clears the stored document before `configuration` is written.
 - `owners` (List of String) Ordered list of owner email addresses for the sidecar (`PUT /api/sidecars/{nameOrID}/owners`). Leave the attribute out to keep owners managed outside Terraform (for example by a pod reconciler); declaring it writes the list on every apply, and removing a declared value clears all owners.
+- `required_rules` (Attributes Set) Rules a listener must have bound before the control plane serves it. A listener named here is left out of the document the sidecar receives until every rule named for it is bound to it through `sidecar_targets`, so a listener added in the same apply as its rules never serves traffic without them, and a rule write that fails keeps it out. The rules need not exist yet. Write each name as a literal or a local: a reference to the rule resource makes a cycle, since the rule references this sidecar's id. When every listener waits, the sidecar keeps the document it runs, or retries at boot. Leave the attribute out to keep rules set outside Terraform; removing a declared value clears them. (see [below for nested schema](#nestedatt--required_rules))
 - `slack_channels` (Map of List of String) Slack channel ids per listener name, where that listener's reviews are posted. Every key must be a listener of `configuration`, with at least one channel. A listener left out uses the organization's default channel. Leave the attribute out to keep channels set outside Terraform; removing a declared value clears every listener it named.
 
 ### Read-Only
@@ -76,6 +77,16 @@ output "payments_sidecar_token" {
 - `last_seen_at` (String) When the sidecar last handshook, RFC 3339. Empty until it does.
 - `token` (String, Sensitive) The token the sidecar sends in `hoop-sidecar-token`. The gateway shows it once, at creation, and stores a hash, so it lives only in this state. Empty on an imported sidecar.
 - `version` (String) The sidecar binary version reported at the last handshake.
+
+<a id="nestedatt--required_rules"></a>
+### Nested Schema for `required_rules`
+
+Required:
+
+- `kind` (String) `guardrail`, `datamasking` or `analyzer`.
+- `listener_name` (String) The listener that waits for the rule. It must be a listener of `configuration`.
+- `name` (String) The rule name.
+
 
 <a id="nestedatt--bound_rules"></a>
 ### Nested Schema for `bound_rules`

@@ -160,6 +160,34 @@ Three things about `sidecar_targets`:
 - Declare it and Terraform owns the set. Removing the attribute later sends an empty set, and the plan warns with the number of listeners the rule leaves.
 - Guardrails append to the listener's own guardrails block. Masking rules replace the listener's own mask block, and several bound to one listener concatenate into it; what two rules naming the same entity do is the sidecar's call, the control plane does not check it. Two analyzer rules on one listener is refused.
 
+## Add a listener and its rules in one apply
+
+A rule binds only to a listener the control plane already has, so Terraform writes `hoop_sidecar` first and the rules after it. A heartbeat between the two writes gets the new listener without its rules, and the listener serves traffic without them until the next heartbeat, about a minute later. If a rule write fails, it stays that way. `depends_on` cannot close this gap: it orders the writes, and the gap is between them. Rules inside `configuration` do not have the gap.
+
+Name the rules in `required_rules`. The control plane then keeps the listener out of the document it serves until each of those rules is bound to it:
+
+```terraform
+resource "hoop_sidecar" "payments" {
+  name = "payments"
+  configuration = jsonencode({
+    listeners = [
+      { name = "appdb", protocol = "postgres", listen = "0.0.0.0:15432", upstream = "appdb.default.svc.cluster.local:5432" },
+      { name = "reports", protocol = "postgres", listen = "0.0.0.0:15433", upstream = "reports.default.svc.cluster.local:5432" },
+    ]
+  })
+  required_rules = [
+    { kind = "guardrail", name = "no-destructive", listener_name = "reports" },
+    { kind = "datamasking", name = "mask-emails", listener_name = "reports" },
+  ]
+}
+```
+
+- Write the rule names as literals or locals. A reference such as `hoop_guardrail.no_destructive.name` makes a cycle, because the rule refers to `hoop_sidecar.payments.id`.
+- The rules need not exist when the sidecar is written. Their `sidecar_targets` bind them, and the listener is served on the first heartbeat after the last one.
+- While a listener waits, the sidecar does not open its port. When every listener of a sidecar waits, the control plane answers 503: a running sidecar keeps its document, and a starting one retries. The sidecar still shows as seen.
+- The hold is only for a listener the sidecar was not served yet. A served listener stays served when a rule is unbound from it, for example while Terraform replaces the rule (destroy, then create): the sidecar keeps the listener open, without that rule, until the new rule is bound. A listener removed and added again waits again.
+- A listener that is not in `required_rules` is served at once, as before. `kind` is `guardrail`, `datamasking` or `analyzer`.
+
 ## Hold statements for approval
 
 An analyzer rule can hold a statement until someone releases it. Who may do that is an access request rule with `access_type = "sidecar"`, named from the analyzer block:
@@ -241,6 +269,7 @@ output "payments_state" {
 | Rename or remove a listener a rule is bound to | `Error: Listener Change Breaks Bound Rules`, naming the rules. Update their `sidecar_targets` first |
 | Change a bound listener's protocol | the same error; a rule type the new protocol cannot run would be refused by the gateway |
 | Put `load_from_disk` inside `configuration` | an error pointing at the attribute, which routes the change through the call the gateway requires |
+| Name a listener in `required_rules` that `configuration` does not have | `Error: Required Rule Names No Listener` |
 | Remove `sidecar_targets` from a rule | a warning with the listener and sidecar counts |
 
 ## Import an existing fleet
